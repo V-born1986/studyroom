@@ -100,6 +100,7 @@ td select{border-color:transparent}
         <option value="h">양옆 한 칸</option>
         <option value="hv">앞뒤옆 한 칸</option>
         <option value="all">대각선까지 한 칸</option>
+        <option value="none">안 띄움(책상이 이미 떨어져 있음)</option>
       </select>
     </label>
     <label><input id="spread" type="checkbox"> 같은 반·같은 학년은 멀리 앉히기</label>
@@ -177,6 +178,7 @@ const NB = {
   h: [[0,-1],[0,1]],
   hv: [[0,-1],[0,1],[-1,0],[1,0]],
   all: [[0,-1],[0,1],[-1,0],[1,0],[-1,-1],[-1,1],[1,-1],[1,1]],
+  none: [],
 };
 // 두 걸음 안(같은 학년·반을 "두 칸 이상" 띄울 때 피하는 칸)
 const NB2 = Object.fromEntries(Object.entries(NB).map(([g, nb]) => {
@@ -292,12 +294,40 @@ const isMate = (p, q) => S.spread && ((p.cls && q.cls === p.cls) || (p.grade && 
 // 자리가 모자랄 때만 붙여 앉힘: lvl 1 다른 학년, lvl 2 같은 학년이라도 다른 반. 같은 반은 절대 붙이지 않음.
 const canTouch = (p, q, lvl) => lvl >= 1 && !(p.cls && q.cls === p.cls) && (lvl >= 2 || !(p.grade && q.grade === p.grade));
 
-// 촘촘하게 앉힐 때 먼저 채우는 자리(이 자리만 다 채워도 띄우기 규칙을 지키며 가장 많이 앉힘)
-const PARITY = { h: (r, c) => c % 2 === 0, hv: (r, c) => (r + c) % 2 === 0, all: (r, c) => r % 2 === 0 && c % 2 === 0 };
+// 촘촘하게 앉힐 때 먼저 채우는 자리(이 자리만 다 채워도 띄우기 규칙을 지키며 가장 많이 앉힘).
+// 줄마다 홀짝을 무작위로 바꿔 자리표가 줄지어 보이지 않게 함
+function parityFn(rnd) {
+  const row = Array.from({ length: S.rows }, () => rnd() < 0.5 ? 1 : 0), o = row[0], o2 = rnd() < 0.5 ? 1 : 0;
+  if (S.gap === 'none') return () => true;
+  if (S.gap === 'h') return (r, c) => (c + row[r]) % 2 === 0;
+  if (S.gap === 'hv') return (r, c) => (r + c + o) % 2 === 0;
+  return (r, c) => (r + o) % 2 === 0 && (c + o2) % 2 === 0;
+}
+// 고개만 돌려도 보이는 정도: 바로 옆·앞뒤 8, 대각선·두 칸 옆 3, 같은 줄 3칸·앞뒤 줄 2칸·두 줄 건너 1칸 안 1~2
+const vis = (dr, dc) => { dr = Math.abs(dr); dc = Math.abs(dc); return dr + dc === 1 ? 8 : dr === 0 ? [0, 0, 3, 1][dc] || 0 : dr === 1 ? [0, 3, 1][dc] || 0 : dr === 2 ? [2, 1][dc] || 0 : 0; };
+// 두 학생이 서로 보이면 얼마나 나쁜가: 같은 반 3, 같은 학년 2, 같은 성별 1(더함)
+const mateW = (p, q) => S.spread ? ((p.cls && q.cls === p.cls) ? 3 : (p.grade && q.grade === p.grade) ? 2 : 0) : 0;
+const seenCost = (p, q, r, c) => { const v = vis(q.r - r, q.c - c); return v ? v * (mateW(p, q) * 2 + (p.sex && q.sex === p.sex ? 1 : 0)) : 0; };
+// 시간이 겹치는 같은 반·학년이 바로 옆·앞뒤에 앉은 쌍 수와 전체 점수
+function seenStats(seats) {
+  const ps = placedList(seats); let pairs = 0, cost = 0;
+  for (let x = 0; x < ps.length; x++) for (let y = x + 1; y < ps.length; y++) {
+    const P = ps[x], Q = ps[y];
+    if (!(P.a < Q.b && Q.a < P.b)) continue;
+    const v = vis(P.r - Q.r, P.c - Q.c);
+    if (!v) continue;
+    if (v === 8 && mateW(P, Q)) pairs++;
+    cost += seenCost(P, Q, P.r, P.c);
+  }
+  return { pairs, cost };
+}
+// 같은 시드면 같은 결과
+const mulberry = a => () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+const SPARE_GOAL = 5;
 
 // 시간대 w에 앉을 가장 좋은 자리. 같은 학년·반과 두 칸 이상 띄울 수 있으면(널널하면) 그 자리를, 아니면 한 칸만 띄운 자리를 고른다.
 // pack이면 엇갈린 자리(PARITY)를 먼저 채워 빈자리 낭비를 줄인다.
-function pick(p, w, placed, seats, pack, lvl = 0) {
+function pick(p, w, placed, seats, pack, lvl = 0, par = null, rnd = Math.random) {
   const over = placed.filter(q => q.a < w.b && w.a < q.b);
   const busy = new Set(), near = new Set();
   for (const q of over) {
@@ -305,44 +335,86 @@ function pick(p, w, placed, seats, pack, lvl = 0) {
     if (!canTouch(p, q, lvl)) around(q, NB[S.gap], busy);
     if (isMate(p, q)) around(q, NB2[S.gap], near);
   }
-  const mates = over.filter(q => isMate(p, q));
   let best = null;
   for (const [r, c] of seats) {
     const k = r + ',' + c;
     if (busy.has(k)) continue;
     const strict = !near.has(k);
-    // 같은 반·학년과의 거리(4칸 이상이면 충분하다고 보고 앞자리부터 채움)
-    const dist = mates.length ? Math.min(4, ...mates.map(q => Math.abs(q.r - r) + Math.abs(q.c - c))) : 4;
+    // 같은 반·학년·성별이 고개 돌려 보이는 정도(작을수록 좋음)
+    const seen = over.reduce((t, q) => t + seenCost(p, q, r, c), 0);
     const touch = lvl ? over.filter(q => NB[S.gap].some(([dr, dc]) => q.r + dr === r && q.c + dc === c)).length : 0;
-    const sameSex = p.sex ? over.filter(q => q.sex === p.sex) : [];
-    const sdist = sameSex.length ? Math.min(4, ...sameSex.map(q => Math.abs(q.r - r) + Math.abs(q.c - c))) : 4;
-    const touchSame = touch ? sameSex.filter(q => NB[S.gap].some(([dr, dc]) => q.r + dr === r && q.c + dc === c)).length : 0;
-    const rank = (pack && PARITY[S.gap](r, c) ? 1000 : 0) + (strict ? 100 : 0) + dist * 10 + sdist - touch * 2000 - touchSame * 500;
+    const touchSame = touch ? over.filter(q => p.sex && q.sex === p.sex).filter(q => NB[S.gap].some(([dr, dc]) => q.r + dr === r && q.c + dc === c)).length : 0;
+    // 같은 점수면 무작위(앞자리부터 채우지 않음)
+    const rank = (pack && par && par(r, c) ? 1000 : 0) + (strict ? 100 : 0) - seen * 4 + rnd() * 6 - touch * 2000 - touchSame * 500;
     if (!best || rank > best.rank) best = { r, c, a: w.a, b: w.b, tag: w.tag, strict, rank, crowd: over.length, touch };
   }
   return best;
 }
 
 // 시간이 정해진 학생 먼저, 자동(전·후 고르기) 학생은 나중에. 각자 시작 빠른 순으로 한 명씩 앉힌다.
-// 두 방식(같은 학년 멀리 / 촘촘하게)으로 앉혀 보고 못 앉은 학생 → 한 칸만 띄운 학생 → 가장 빠듯한 때 여유 순으로 나은 쪽을 고른다.
+// 무작위로 여러 번(넓게 / 촘촘하게) 앉혀 보고 못 앉은 학생 → 붙여 앉힌 쌍 → 여유 자리(5석까지) → 같은 반·학년이 보이는 정도 →
+// 한 칸만 띄운 학생 → 여유 자리 순으로 가장 나은 것을 고른다. 누를 때마다 다른 배치가 나온다.
 // shortcut: 그래도 탐욕 배치라 아주 빠듯하면 이론상 가능한 경우에도 못 앉히는 학생이 생길 수 있음. 그때는 책상을 늘리거나 띄우기를 줄이기.
-function place() {
+function place(base = (Date.now() ^ (Math.random() * 1e9)) >>> 0) {
   const score = s => {
-    const segs = spareSegments(s);
-    return [s.filter(x => !x).length, touchPairs(s).length, s.filter(x => x && !x.strict).length, segs.length ? -Math.min(...segs.map(x => x[2])) : 0];
+    const segs = spareSegments(s), minSpare = segs.length ? Math.min(...segs.map(x => x[2])) : 0;
+    return [s.filter(x => !x).length, touchPairs(s).length, -Math.min(minSpare, SPARE_GOAL), seenStats(s).cost, s.filter(x => x && !x.strict).length, -minSpare];
   };
-  const better = (x, y) => { for (let j = 0; j < 4; j++) if (x.sc[j] !== y.sc[j]) return x.sc[j] < y.sc[j]; return false; };
+  const better = (x, y) => { for (let j = 0; j < x.sc.length; j++) if (x.sc[j] !== y.sc[j]) return x.sc[j] < y.sc[j]; return false; };
   let best = null;
-  // 못 앉거나 붙여 앉힌 학생이 있으면, 같은 시간대 학생의 순서를 바꿔 몇 번 더 해 본다(늘 같은 결과가 나오게 순서는 고정).
-  for (let seed = 0; seed < 40 && !(best && best.sc[0] + best.sc[1] === 0 && seed >= 1); seed++) for (const pack of [false, true]) {
-    const s = placeWith(pack, seed), t = { s, sc: score(s), pack };
+  for (let n = 0; n < 24; n++) for (const pack of [false, true]) {
+    const s = placeWith(pack, (base + n * 7919) >>> 0), t = { s, sc: score(s), pack };
     if (!best || better(t, best)) best = t;
   }
   S.packed = best.pack;
-  return best.s;
+  return improve(best.s, mulberry(base ^ 0x9e3779b9));
 }
-function placeWith(pack, seed = 0) {
-  const tie = i => seed ? Math.imul((i + 1) ^ Math.imul(seed, 40503), 2654435761) >>> 0 : i;
+
+// 다 앉힌 뒤 다듬기: 같은 시간대 학생끼리 자리를 바꾸거나(빈자리 모양은 그대로라 여유 자리 수가 안 바뀜),
+// "안 띄움"이면 빈자리로 옮겨서, 같은 반·학년·성별이 서로 보이는 정도가 줄면 바꾼다.
+function improve(seats, rnd) {
+  const ps = placedList(seats).map(p => ({ ...p, pin: !!seats[p.i].pin }));
+  if (ps.length < 2) return seats;
+  const nb = NB[S.gap], ov = (p, q) => p.a < q.b && q.a < p.b;
+  const costAt = (p, r, c, skip) => ps.reduce((t, q) => t + (q !== p && q !== skip && ov(p, q) ? seenCost(p, q, r, c) : 0), 0);
+  // 그 자리에서 시간이 겹치는 옆 학생과 붙는 것이 허용되는가(같은 반 금지, 다른 반은 원래 붙어 있던 경우만)
+  const okAt = (p, r, c, skip) => ps.every(q => q === p || q === skip || !ov(p, q) || !nb.some(([dr, dc]) => q.r + dr === r && q.c + dc === c) || canTouch(p, q, 2));
+  const seatsAll = seatList();
+  for (let pass = 0; pass < 6; pass++) {
+    let changed = false;
+    const order = ps.map((p, j) => [rnd(), j]).sort((x, y) => x[0] - y[0]).map(x => ps[x[1]]);
+    for (const p of order) {
+      if (p.pin) continue;
+      const here = costAt(p, p.r, p.c);
+      if (!here) continue;
+      let bestD = -1e-9, act = null;
+      for (const q of ps) {
+        if (q === p || q.pin || q.a !== p.a || q.b !== p.b) continue;
+        // 둘 사이 점수는 바꿔도 같으므로 빼고 비교
+        const d = costAt(p, q.r, q.c, q) + costAt(q, p.r, p.c, p) - costAt(p, p.r, p.c, q) - costAt(q, q.r, q.c, p);
+        if (d < bestD && okAt(p, q.r, q.c, q) && okAt(q, p.r, p.c, p)) { bestD = d; act = { q }; }
+      }
+      if (S.gap === 'none') for (const [r, c] of seatsAll) {
+        if (ps.some(q => q !== p && q.r === r && q.c === c && ov(p, q))) continue;
+        const d = costAt(p, r, c) - here;
+        if (d < bestD) { bestD = d; act = { r, c }; }
+      }
+      if (!act) continue;
+      if (act.q) { const q = act.q; [p.r, q.r] = [q.r, p.r]; [p.c, q.c] = [q.c, p.c]; } else { p.r = act.r; p.c = act.c; }
+      changed = true;
+    }
+    if (!changed) break;
+  }
+  const out = seats.slice();
+  for (const p of ps) {
+    const near = ps.some(q => q !== p && ov(p, q) && isMate(p, q) && NB2[S.gap].some(([dr, dc]) => q.r + dr === p.r && q.c + dc === p.c));
+    out[p.i] = { ...seats[p.i], k: p.r + ',' + p.c, strict: !near };
+  }
+  return out;
+}
+function placeWith(pack, seed = 1) {
+  const rnd = mulberry(seed), par = parityFn(rnd), key = S.students.map(() => rnd());
+  const tie = i => key[i];
   const seats = seatList();
   const seatSet = new Set(seats.map(([r, c]) => r + ',' + c));
   const items = S.students.map((s, i) => ({ i, cls: String(s.cls || '').trim(), grade: String(s.grade || '').trim(), sex: sexOf(s), pin: pinOf(s, seatSet), ...windows(s) }))
@@ -363,7 +435,7 @@ function placeWith(pack, seed = 0) {
       if (best) { placed.push({ ...p, ...best }); result[p.i] = { k: p.pin, a: best.a, b: best.b, tag: best.tag, strict: true, pin: true }; continue; }
     }
     for (let lvl = 0; lvl <= 2 && !best; lvl++) for (const w of p.wins) {
-      const c = pick(p, w, placed, seats, pack, lvl);
+      const c = pick(p, w, placed, seats, pack, lvl, par, rnd);
       if (c && (!best || c.rank > best.rank || (c.rank === best.rank && c.crowd < best.crowd))) best = c;
     }
     if (best) {
@@ -558,8 +630,10 @@ function renderRest(no) {
     const stale = S.seats.length !== S.students.length || S.dirty;
     const un = S.students.filter((s, i) => !S.seats[i]).length, bad = violations(S.seats);
     const loose = S.seats.filter(x => x && !x.strict).length;
-    msg = `<span class="ok">${S.students.length - un}명 배치</span>${S.packed ? ' · 자리가 빠듯해 엇갈린 자리부터 촘촘하게 앉힘' : ''}`;
-    if (S.spread) msg += loose ? ` · 같은 학년·반을 한 칸만 띄운 학생 ${loose}명(자리가 빠듯해서)` : ' · 같은 학년·반은 모두 두 칸 이상 띄움';
+    msg = `<span class="ok">${S.students.length - un}명 배치</span>${S.packed ? ' · 여유 자리를 남기려고 엇갈린 자리부터 앉힘' : ''}`;
+    const ss = seenStats(S.seats);
+    if (S.spread) msg += ss.pairs ? ` · 같은 반·학년이 바로 옆·앞뒤에 앉은 쌍 ${ss.pairs}(자리가 모자라 어쩔 수 없음)` : ' · 같은 반·학년은 바로 옆·앞뒤에 없음(서로 떨어지게 흩어 앉힘)';
+    if (S.spread && loose) msg += loose ? ` · 같은 학년·반을 한 칸만 띄운 학생 ${loose}명(자리가 빠듯해서)` : ' · 같은 학년·반은 모두 두 칸 이상 띄움';
     const pinned = S.seats.filter(x => x && x.pin).length;
     if (pinned) msg += ` · 📌 고정 자리 ${pinned}명`;
     if (un) msg += ` · <span class="bad">${un}명 못 앉힘(시간을 확인하거나 책상을 늘리세요)</span>`;
