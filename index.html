@@ -224,9 +224,20 @@ function load() {
   try { s = Object.assign(def, JSON.parse(localStorage.getItem(KEY)) || {}); } catch { s = def; }
   // v0.2 저장분: 자리가 문자열이고 time이 자습 시작이었다 → time은 "직접 시작"으로 그대로 쓰고 배치만 다시
   if (s.seats && s.seats.some(x => typeof x === 'string')) s.seats = null;
+  // v0.11: 요일마다 명단·배치를 따로 둠. 옛 저장분은 저장된 요일의 명단으로 옮김. 열면 오늘 요일(일요일 빼고)로.
+  if (!s.byDay) { s.byDay = {}; stashDay(s); }
+  const today = DAYS[(new Date().getDay() + 6) % 7];
+  if (today !== '일' && today !== s.day) useDay(s, today);
   return s;
 }
-function save() { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch {} }
+// 요일마다 따로 두는 것(성별 목록·고정 자리·책상은 모든 요일 같이 씀)
+function stashDay(s) { s.byDay[s.day] = Object.fromEntries(['students', 'seats', 'view', 'dirty', 'packed'].map(k => [k, s[k]])); }
+function useDay(s, d) {
+  stashDay(s); s.day = d;
+  const b = s.byDay[d] || {};
+  s.students = b.students || []; s.seats = b.seats || null; s.view = b.view || ''; s.dirty = !!b.dirty; s.packed = !!b.packed;
+}
+function save() { try { stashDay(S); localStorage.setItem(KEY, JSON.stringify(S)); } catch {} }
 
 // ---- 시간 해석 ----
 function parseClock(t) {
@@ -520,7 +531,9 @@ function renderDay() {
   $('day').innerHTML = DAYS.map(d => `<option${d === S.day ? ' selected' : ''}>${d}</option>`).join('');
   const ps = PERIODS[S.day] || [];
   $('periods').innerHTML = ps.map(p => `<option value="${p}">`).join('');
-  $('periodHint').textContent = ps.length ? `${S.day}요일 수업: ${ps.join(' / ')}` : `${S.day}요일은 정해진 수업 시간이 없습니다.`;
+  const kept = DAYS.filter(d => d !== S.day && S.byDay[d] && (S.byDay[d].students || []).length).map(d => `${d} ${S.byDay[d].students.length}명`);
+  $('periodHint').textContent = (ps.length ? `${S.day}요일 수업: ${ps.join(' / ')}` : `${S.day}요일은 정해진 수업 시간이 없습니다.`) +
+    ` · 요일마다 명단이 따로 저장됩니다${kept.length ? '(저장된 다른 요일: ' + kept.join(', ') + ')' : ''}`;
 }
 
 function renderList() {
@@ -669,7 +682,7 @@ $('deskGrid').addEventListener('click', e => {
   i >= 0 ? S.off.splice(i, 1) : S.off.push(k);
   changed(); renderDesk(); renderSeats();
 });
-$('day').addEventListener('change', e => { S.day = e.target.value; save(); renderDay(); renderSeats(); });
+$('day').addEventListener('change', e => { useDay(S, e.target.value); save(); renderAll(); });
 
 function parseRows(text) {
   return text.split(/\r?\n/).map(l => l.split('\t').map(x => x.trim()))
